@@ -9,6 +9,10 @@ app.use(express.static(path.join(__dirname, 'public')))
 app.set('views', path.join(__dirname, 'views'))
 app.set('view engine', 'ejs')
 
+app.get('/health', (req, res) => {
+  res.status(200).send('OK')
+})
+
 app.get('/', (req, res) => {
   console.log(`Rendering 'pages/index' for route '/'`)
   res.render('pages/index')
