@@ -22,7 +22,7 @@ jobs:
       - name: Checkout source code
         uses: actions/checkout@v6
 
-      - name: Configure AWS credentials
+      - name: Configure AWS credentials using OIDC
         uses: aws-actions/configure-aws-credentials@v6
         with:
           role-to-assume: arn:aws:iam::991602691745:role/GitHubActions-ECR-Role
@@ -42,12 +42,34 @@ jobs:
 
       - name: Test application health
         run: |
-          docker run -d --name test-app -p 127.0.0.1:5006:5006 \
+          docker run -d \
+            --name test-app \
+            -p 127.0.0.1:5006:5006 \
             "$ECR_REGISTRY/$ECR_REPOSITORY:$GITHUB_SHA"
-          curl --retry 10 --retry-connrefused --retry-delay 2 \
-            -fsS http://127.0.0.1:5006/health
-          docker rm -f test-app
+
+          trap 'docker rm -f test-app' EXIT
+
+          for i in {1..15}; do
+            echo "Health check attempt $i"
+
+            if curl -fsS --max-time 3 http://127.0.0.1:5006/health; then
+              echo "Application is healthy"
+              exit 0
+            fi
+
+            echo "Waiting for application to start..."
+            sleep 2
+          done
+
+          echo "Application health check failed"
+          docker logs test-app
+          exit 1
 
       - name: Push Docker image to ECR
         run: |
           docker push "$ECR_REGISTRY/$ECR_REPOSITORY:$GITHUB_SHA"
+
+      - name: Display pushed image URI
+        run: |
+          echo "Docker image pushed successfully"
+          echo "$ECR_REGISTRY/$ECR_REPOSITORY:$GITHUB_SHA"
