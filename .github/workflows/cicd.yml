@@ -9,12 +9,18 @@ permissions:
   id-token: write
   contents: read
 
+concurrency:
+  group: node-app-ec2-main
+  cancel-in-progress: false
+
 env:
   AWS_REGION: ap-south-1
   ECR_REPOSITORY: node-app
   ECR_REGISTRY: 991602691745.dkr.ecr.ap-south-1.amazonaws.com
+  AWS_ROLE: arn:aws:iam::991602691745:role/GitHubActions-ECR-Role
 
 jobs:
+  # Continuous Integration
   build-and-push:
     runs-on: ubuntu-latest
 
@@ -25,22 +31,36 @@ jobs:
       - name: Configure AWS credentials using OIDC
         uses: aws-actions/configure-aws-credentials@v6
         with:
-          role-to-assume: arn:aws:iam::991602691745:role/GitHubActions-ECR-Role
+          role-to-assume: ${{ env.AWS_ROLE }}
           aws-region: ${{ env.AWS_REGION }}
 
       - name: Verify AWS identity
         run: aws sts get-caller-identity
 
       - name: Login to Amazon ECR
+        shell: bash
         run: |
           aws ecr get-login-password --region "$AWS_REGION" |
-          docker login --username AWS --password-stdin "$ECR_REGISTRY"
+            docker login --username AWS --password-stdin "$ECR_REGISTRY"
+
+      - name: Check immutable commit tag
+        id: check
+        run: |
+          count=$(aws ecr batch-get-image \
+            --repository-name "$ECR_REPOSITORY" \
+            --image-ids imageTag="$GITHUB_SHA" \
+            --query 'length(images)' \
+            --output json)
+
+          echo "count=$count" >> "$GITHUB_OUTPUT"
 
       - name: Build Docker image
+        if: steps.check.outputs.count == '0'
         run: |
           docker build -t "$ECR_REGISTRY/$ECR_REPOSITORY:$GITHUB_SHA" .
 
       - name: Test application health
+        if: steps.check.outputs.count == '0'
         run: |
           docker run -d \
             --name test-app \
@@ -66,10 +86,178 @@ jobs:
           exit 1
 
       - name: Push Docker image to ECR
+        if: steps.check.outputs.count == '0'
         run: |
           docker push "$ECR_REGISTRY/$ECR_REPOSITORY:$GITHUB_SHA"
 
-      - name: Display pushed image URI
+      - name: Display image URI
         run: |
-          echo "Docker image pushed successfully"
+          echo "Docker image available in ECR"
           echo "$ECR_REGISTRY/$ECR_REPOSITORY:$GITHUB_SHA"
+
+  # Continuous Deployment
+  deploy:
+    needs: build-and-push
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    env:
+      INSTANCE_ID: i-0739a6d2eda7d4328
+
+    steps:
+      - name: Authenticate with AWS
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ env.AWS_ROLE }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Deploy and verify on EC2
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cat > deploy.sh <<'SCRIPT'
+          set -eu
+
+          export PATH="$PATH:/usr/local/bin:/snap/bin"
+
+          DOCKER_CONFIG=$(mktemp -d)
+          export DOCKER_CONFIG
+          trap 'rm -rf "$DOCKER_CONFIG"' EXIT
+
+          app=node-app-container
+          backup="$app-old"
+
+          echo "Logging into Amazon ECR"
+
+          aws ecr get-login-password --region ap-south-1 |
+            docker login --username AWS --password-stdin "$registry"
+
+          echo "Pulling Docker image"
+
+          docker pull "$image"
+
+          if docker container inspect "$backup" >/dev/null 2>&1; then
+            echo "Backup already exists. Check docker ps -a before retrying." >&2
+            exit 1
+          fi
+
+          previous=no
+
+          if docker container inspect "$app" >/dev/null 2>&1; then
+            echo "Creating backup of existing container"
+
+            docker rename "$app" "$backup"
+
+            if ! docker stop "$backup"; then
+              docker rename "$backup" "$app"
+              exit 1
+            fi
+
+            previous=yes
+          fi
+
+          healthy() {
+            for i in $(seq 1 20); do
+              echo "Health check attempt $i"
+
+              if [ "$(docker inspect -f '{{.State.Health.Status}}' "$app")" = healthy ] &&
+                 curl -fsS --max-time 2 http://127.0.0.1:5006/health; then
+                return 0
+              fi
+
+              sleep 2
+            done
+
+            return 1
+          }
+
+          echo "Starting new container"
+
+          if docker run -d \
+            --restart unless-stopped \
+            --name "$app" \
+            -p 5006:5006 \
+            "$image" && healthy; then
+
+            echo "Deployment successful"
+            echo "Deployed image $image"
+
+            if [ "$previous" = yes ]; then
+              docker rm "$backup"
+            fi
+
+            exit 0
+          fi
+
+          echo "Deployment failed. Starting rollback." >&2
+
+          docker rm -f "$app" || true
+
+          if [ "$previous" = yes ]; then
+            docker rename "$backup" "$app"
+            docker start "$app"
+
+            if healthy; then
+              echo "Previous container restored successfully."
+            else
+              echo "Rollback health check failed." >&2
+            fi
+          fi
+
+          exit 1
+          SCRIPT
+
+          params=$(jq -n \
+            --arg registry "$ECR_REGISTRY" \
+            --arg image "$ECR_REGISTRY/$ECR_REPOSITORY:$GITHUB_SHA" \
+            --rawfile script deploy.sh \
+            '{commands:[("registry=" + ($registry|@sh) + "\nimage=" + ($image|@sh) + "\n" + $script)],executionTimeout:["300"]}')
+
+          id=$(aws ssm send-command \
+            --instance-ids "$INSTANCE_ID" \
+            --document-name AWS-RunShellScript \
+            --parameters "$params" \
+            --timeout-seconds 60 \
+            --query Command.CommandId \
+            --output text)
+
+          echo "SSM command ID $id"
+
+          for i in {1..80}; do
+            sleep 5
+
+            if ! result=$(aws ssm get-command-invocation \
+              --command-id "$id" \
+              --instance-id "$INSTANCE_ID" \
+              --output json 2>ssm-error.txt); then
+
+              if grep -q InvocationDoesNotExist ssm-error.txt; then
+                continue
+              fi
+
+              cat ssm-error.txt >&2
+              exit 1
+            fi
+
+            status=$(jq -r .Status <<< "$result")
+
+            echo "SSM deployment status $status"
+
+            case "$status" in
+              Pending|InProgress|Delayed)
+                continue
+                ;;
+              Success)
+                jq -r .StandardOutputContent <<< "$result"
+                exit 0
+                ;;
+              *)
+                jq -r '.StandardOutputContent,.StandardErrorContent' <<< "$result"
+                exit 1
+                ;;
+            esac
+          done
+
+          echo "SSM deployment status check timed out"
+          exit 1
